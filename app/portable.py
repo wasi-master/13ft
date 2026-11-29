@@ -7,11 +7,14 @@ import uuid
 import threading
 import time
 from functools import lru_cache
+from html import escape
 from urllib.parse import urljoin, urlparse, quote, unquote
 from flask import request, Response
 from bs4 import BeautifulSoup
 
 app = flask.Flask(__name__)
+app.config["ARTICLE_FETCH_ENDPOINT"] = os.environ.get("THIRTEENFT_FETCH_ENDPOINT", "").strip()
+MAX_FETCH_RESPONSE_BYTES = 8 * 1024 * 1024
 
 _DEFAULT_STRINGS = {
     "heading": "Enter Website Link",
@@ -840,8 +843,69 @@ def fetch_via_archive_ph(url, job_id=None):
     return None, None
 
 
+def is_web_url(value):
+    if not isinstance(value, str) or re.search(r"[\x00-\x20\\\x7f]", value):
+        return False
+    try:
+        parsed = urlparse(value)
+        return bool(parsed.scheme in {"http", "https"} and parsed.hostname and parsed.username is None)
+    except ValueError:
+        return False
+
+
+def fetch_from_service(endpoint, url, strings, job_id):
+    if "://" not in url:
+        url = "https://" + url
+    if not is_web_url(url):
+        raise UserFacingError(strings["invalid_url"])
+    if not is_web_url(endpoint):
+        raise UserFacingError(strings["request_error"])
+
+    set_step(job_id, "fetch")
+    with requests.Session() as client:
+        client.trust_env = False
+        with client.post(endpoint, json={"url": url}, timeout=(3, 25), allow_redirects=False, stream=True) as response:
+            if response.status_code != 200:
+                raise UserFacingError(strings["request_error"])
+            body = bytearray()
+            for chunk in response.iter_content(chunk_size=16384):
+                if len(body) + len(chunk) > MAX_FETCH_RESPONSE_BYTES:
+                    raise UserFacingError(strings["request_error"])
+                body.extend(chunk)
+
+    try:
+        source = json.loads(body)["source"]
+        final_url, media_type, document = source["url"], source["media_type"], source["document"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise UserFacingError(strings["request_error"]) from exc
+    if not is_web_url(final_url) or not isinstance(document, str):
+        raise UserFacingError(strings["request_error"])
+
+    set_step(job_id, "process")
+    if media_type == "text/plain":
+        return f"<!doctype html><meta charset=utf-8><pre>{escape(document)}</pre>"
+    if media_type not in ("text/html", "application/xhtml+xml"):
+        raise UserFacingError(strings["request_error"])
+    return process_html_document(document, final_url)
+
+
+@app.after_request
+def isolate_external_articles(response):
+    if app.config["ARTICLE_FETCH_ENDPOINT"] and request.endpoint in {"get_article", "show_article"}:
+        response.headers["Content-Security-Policy"] = (
+            "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; "
+            "base-uri http: https:; form-action 'none'; frame-ancestors 'none'"
+        )
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
 def bypass_paywall(url, strings, job_id=None):
     set_step(job_id, 'connect')
+
+    if endpoint := app.config["ARTICLE_FETCH_ENDPOINT"]:
+        return fetch_from_service(endpoint, url, strings, job_id)
 
     if not url.startswith("http"):
         url = "https://" + url

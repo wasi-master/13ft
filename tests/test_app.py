@@ -18,9 +18,9 @@ class AppTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {"LOCALE": "en"})
         self.env.start()
         self.addCleanup(self.env.stop)
-        self.network = patch.object(web.requests.sessions.Session, "request", side_effect=AssertionError("Unexpected network access"))
-        self.network.start()
-        self.addCleanup(self.network.stop)
+        network = patch.object(web.requests.sessions.Session, "request", side_effect=AssertionError("Unexpected network access"))
+        self.network = network.start()
+        self.addCleanup(network.stop)
         web.jobs.clear()
         web.page_cache.clear()
         web.load_strings_for_locale.cache_clear()
@@ -130,6 +130,46 @@ class AppTests(unittest.TestCase):
             result = web.bypass_paywall("example.com/news/article", self.strings)
         get.assert_called_once_with(URL, headers=web.googlebot_headers, timeout=30)
         self.assertIn("Useful article content", result)
+
+    def test_configured_fetcher_supplies_article_and_final_url(self):
+        endpoint = "http://fetcher:8080/fetch"
+        final_url = "https://example.org/other/article"
+        response = Mock(status_code=200)
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.iter_content.return_value = [json.dumps({"source": {
+            "url": final_url, "media_type": "text/html", "document": ARTICLE,
+        }}).encode()]
+        self.network.side_effect = None
+        self.network.return_value = response
+        with patch.dict(web.app.config, {"ARTICLE_FETCH_ENDPOINT": endpoint}):
+            page = self.client.post("/article", data={"link": URL + "?q=a%26b"})
+            self.assertNotIn("Content-Security-Policy", self.client.get("/").headers)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b"https://example.org/other/", page.data)
+        self.assertIn(b"Useful article content", page.data)
+        self.assertTrue(page.headers["Content-Security-Policy"].startswith("sandbox;"))
+        self.network.assert_called_once_with(
+            "POST", endpoint, json={"url": URL + "?q=a%26b"}, data=None,
+            timeout=(3, 25), allow_redirects=False, stream=True,
+        )
+
+    def test_configured_fetcher_failure_does_not_use_other_fetch_methods(self):
+        endpoint = "http://fetcher:8080/fetch"
+        self.network.side_effect = None
+        for status, payload in [(302, b""), (503, b""), (200, b"{}"), (200, b"invalid JSON")]:
+            with self.subTest(status=status, payload=payload):
+                self.network.reset_mock()
+                response = Mock(status_code=status)
+                response.__enter__ = Mock(return_value=response)
+                response.__exit__ = Mock(return_value=False)
+                response.iter_content.return_value = [payload]
+                self.network.return_value = response
+                with patch.dict(web.app.config, {"ARTICLE_FETCH_ENDPOINT": endpoint}):
+                    page = self.client.post("/article", data={"link": URL})
+                self.assertEqual(page.status_code, 400)
+                self.assertEqual(page.get_data(as_text=True), self.strings["request_error"])
+                self.network.assert_called_once()
 
     def test_blocked_response_uses_archive(self):
         response = Mock(status_code=403, text="Blocked", url=URL)

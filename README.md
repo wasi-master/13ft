@@ -173,6 +173,30 @@ WantedBy=multi-user.target
 </VirtualHost>
 ```
 
+## Use an external article fetcher
+
+Set `THIRTEENFT_FETCH_ENDPOINT` to an HTTP(S) endpoint you operate, such as `http://fetcher:8080/fetch`.
+In Docker Compose, pass it as an environment variable on the 13ft service. When configured, all article
+requests go to that service and failures end the request before any fallback.
+
+13ft sends a JSON POST body like `{"url":"https://example.com/news/article"}`. Return the final page URL
+after redirects, its media type, and the decoded content in a JSON response.
+
+```json
+{
+  "source": {
+    "url": "https://example.com/news/article",
+    "media_type": "text/html",
+    "document": "<article>Example content</article>"
+  }
+}
+```
+
+Supported media types are `text/html`, `application/xhtml+xml`, and `text/plain`. The response size
+limit is 8 MiB. The fetcher controls destination and redirect policy. Restrict its network access and
+check resolved addresses before connecting. 13ft renders these articles in a browser sandbox that
+blocks scripts, forms, and remote resources.
+
 ## Localisation
 
 The UI strings can be localised by setting the `LOCALE` environment variable before starting the app. Locale files live in `app/locales/<locale>.json`.
