@@ -157,6 +157,24 @@ class AppTests(unittest.TestCase):
             self.assertIn("Useful article content", web.bypass_paywall("https://medium.com/story", self.strings))
         get.assert_not_called()
 
+    def test_page_using_cloudflare_cdn_is_not_a_challenge(self):
+        page = (
+            '<html><head><script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>'
+            '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></head>'
+            "<body><p>Useful article content.</p></body></html>"
+        )
+        self.assertFalse(web.is_challenge_page(page))
+
+    def test_cloudflare_challenge_and_error_pages_are_detected(self):
+        pages = {
+            "challenge": "<title>Just a moment...</title><noscript>Enable JavaScript and cookies to continue</noscript>",
+            "block": '<title>Attention Required! | Cloudflare</title><div id="cf-error-details">',
+            "access denied": '<title>Access denied | example.com | Cloudflare</title><div id="cf-error-details">',
+        }
+        for name, page in pages.items():
+            with self.subTest(name):
+                self.assertTrue(web.is_challenge_page(page))
+
     def test_cache_removes_only_expired_entries(self):
         web.page_cache.update({"old": {"timestamp": 0}, "fresh": {"timestamp": 999}})
         with patch.object(web.time, "time", return_value=1000):
