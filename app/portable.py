@@ -9,6 +9,7 @@ import time
 from functools import lru_cache
 from urllib.parse import urljoin, urlparse, quote, unquote
 from flask import request, Response
+from werkzeug.urls import uri_to_iri
 from bs4 import BeautifulSoup
 
 app = flask.Flask(__name__)
@@ -917,14 +918,13 @@ def clean_page_cache():
 def fetch_worker(job_id, url, strings):
     try:
         result = bypass_paywall(url, strings, job_id)
+        # get_article looks the page up by request.url, which is in this form.
+        cache_key = uri_to_iri("/" + normalize_cache_url(url))[1:]
         # Never cache challenge/error pages — only store clean article HTML.
         if not is_challenge_page(result):
-            cache_key = normalize_cache_url(url)
             with page_cache_lock:
                 clean_page_cache()
                 page_cache[cache_key] = {'html': result, 'timestamp': time.time()}
-        else:
-            cache_key = normalize_cache_url(url)
         with jobs_lock:
             jobs[job_id]['result'] = cache_key
             jobs[job_id]['step'] = 'done'

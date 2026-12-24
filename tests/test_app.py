@@ -125,6 +125,20 @@ class AppTests(unittest.TestCase):
                 self.client.get("/status", query_string={"url": link}).get_data()
                 self.assertEqual(fetch.call_args.args[0], expected)
 
+    def test_status_redirect_finds_the_cached_page(self):
+        def start(thread):
+            thread._target(*thread._args, **thread._kwargs)
+        links = [
+            "https://example.com/wiki/%E0%A6%AC%E0%A6%BE",
+            "https://example.com/search?q=salt%26pepper&c=%23food",
+        ]
+        for link in links:
+            with self.subTest(link), patch.object(web.threading.Thread, "start", start), patch.object(web, "bypass_paywall", return_value=ARTICLE) as fetch:
+                body = self.client.get("/status", query_string={"url": link}).get_data(as_text=True)
+                redirect = json.loads(body.split("data: ", 1)[1].strip())["redirect"]
+                self.assertEqual(self.client.get(redirect).get_data(as_text=True), ARTICLE)
+                fetch.assert_called_once()
+
     def test_html_fixes_relative_links(self):
         soup = web.BeautifulSoup(web.process_html_document(ARTICLE, URL), "html.parser")
         self.assertEqual(soup.base["href"], "https://example.com/news/")
