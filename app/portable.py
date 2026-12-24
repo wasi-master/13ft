@@ -968,8 +968,11 @@ def main_page():
 
 @app.route("/status")
 def status_stream():
-    raw_url = request.args.get("url", "")
-    url = unquote(raw_url)
+    url = request.args.get("url", "")
+    # request.args is already decoded. Only a link that was pasted fully
+    # encoded (https%3A%2F%2F...) still needs decoding.
+    if url.lower().startswith(("http%3a", "https%3a")):
+        url = unquote(url)
 
     if not url:
         return "Missing URL", 400
