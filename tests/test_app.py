@@ -168,6 +168,7 @@ class AppTests(unittest.TestCase):
     def test_cloudflare_challenge_and_error_pages_are_detected(self):
         pages = {
             "challenge": "<title>Just a moment...</title><noscript>Enable JavaScript and cookies to continue</noscript>",
+            "translated challenge": "<title>Un momento...</title><script>window._cf_chl_opt = {cvId: '3'};</script>",
             "block": '<title>Attention Required! | Cloudflare</title><div id="cf-error-details">',
             "access denied": '<title>Access denied | example.com | Cloudflare</title><div id="cf-error-details">',
         }
