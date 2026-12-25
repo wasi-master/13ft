@@ -683,8 +683,12 @@ def process_html_document(html_content, original_url):
 CHALLENGE_SIGNATURES = [
     "just a moment",
     "checking your browser",
-    "cloudflare",
+    # Cloudflare block and error pages. The bare word "cloudflare" is also in
+    # ordinary pages that load scripts from cdnjs.cloudflare.com.
+    "cf-error-details",
     "cf-challenge",
+    # Set by the Cloudflare challenge script, whatever the page language.
+    "_cf_chl_opt",
     "ddos protection",
     "attention required",
     "enable javascript and cookies to continue",
