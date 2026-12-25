@@ -8,10 +8,11 @@ import threading
 import time
 from functools import lru_cache
 from html import escape
-from urllib.parse import urljoin, urlparse, quote, unquote
+from urllib.parse import urldefrag, urljoin, urlparse, quote, unquote
 from flask import request, Response
-from werkzeug.urls import uri_to_iri
 from bs4 import BeautifulSoup
+from bs4.dammit import EncodingDetector
+from requests.utils import requote_uri
 
 app = flask.Flask(__name__)
 app.config["ARTICLE_FETCH_ENDPOINT"] = os.environ.get("THIRTEENFT_FETCH_ENDPOINT", "").strip()
@@ -93,6 +94,11 @@ jobs_lock = threading.Lock()
 page_cache = {}
 page_cache_lock = threading.Lock()
 PAGE_CACHE_TTL = 300
+PAGE_CACHE_MAX_ENTRIES = 100
+
+# Seconds of silence on the progress stream before a comment is sent, so that
+# reverse proxies don't drop the connection during a slow fetch.
+STREAM_KEEPALIVE = 15
 
 
 class UserFacingError(Exception):
@@ -623,9 +629,9 @@ def process_html_document(html_content, original_url):
 
     base_tag = soup.find("base")
     if base_tag:
-        # Always overwrite — sites may have <base href="/"> which would resolve
-        # root-relative asset paths to the 13ft server instead of the original domain.
-        base_tag["href"] = base_url
+        # Resolve the page's own base against the original URL, as a browser
+        # would. Left alone, <base href="/"> would point at the 13ft server.
+        base_tag["href"] = urljoin(original_url, base_tag.get("href") or base_url)
     else:
         new_base_tag = soup.new_tag("base", href=base_url)
         if soup.head:
@@ -719,9 +725,28 @@ def is_challenge_page(html_text):
     return hits >= 2
 
 
+def update_job(job_id, **changes):
+    """Update a job. Does nothing once the client has gone and the job is removed."""
+    with jobs_lock:
+        if job_id in jobs:
+            jobs[job_id].update(changes)
+
+
 def set_step(job_id, step):
-    if job_id and job_id in jobs:
-        jobs[job_id]['step'] = step
+    update_job(job_id, step=step)
+
+
+def response_text(resp):
+    """
+    Decode a page using the charset it declares, in its headers or markup.
+    Guessing from the bytes is often wrong on short pages, so it is the last resort.
+    """
+    if "charset" not in resp.headers.get("Content-Type", "").lower():
+        resp.encoding = (
+            EncodingDetector.find_declared_encoding(resp.content, is_html=True)
+            or resp.apparent_encoding
+        )
+    return resp.text
 
 
 REAL_BROWSER_HEADERS = {
@@ -777,8 +802,7 @@ def fetch_via_freedium(url, job_id=None):
             )
             if resp.status_code != 200:
                 continue
-            resp.encoding = resp.apparent_encoding
-            text = resp.text
+            text = response_text(resp)
             if is_challenge_page(text):
                 continue
             if not freedium_has_article(text):
@@ -807,8 +831,12 @@ def fetch_via_archive_org(url, job_id=None):
                 1,
             )
         resp = requests.get(archived_url, headers=googlebot_headers, timeout=30)
-        resp.encoding = resp.apparent_encoding
-        return resp.text, resp.url
+        if resp.status_code != 200:
+            return None, None
+        # The id_ snapshot is the untouched original page, so its relative links
+        # belong to the original site and not to web.archive.org.
+        original_url = resp.url.split("id_/", 1)[-1]
+        return response_text(resp), original_url
     except Exception:
         return None, None
 
@@ -859,8 +887,6 @@ def is_web_url(value):
 
 
 def fetch_from_service(endpoint, url, strings, job_id):
-    if "://" not in url:
-        url = "https://" + url
     if not is_web_url(url):
         raise UserFacingError(strings["invalid_url"])
     if not is_web_url(endpoint):
@@ -908,12 +934,10 @@ def isolate_external_articles(response):
 
 def bypass_paywall(url, strings, job_id=None):
     set_step(job_id, 'connect')
+    url = canonical_url(url)
 
     if endpoint := app.config["ARTICLE_FETCH_ENDPOINT"]:
         return fetch_from_service(endpoint, url, strings, job_id)
-
-    if not url.startswith("http"):
-        url = "https://" + url
 
     medium = is_medium_url(url)
     html_text = ""
@@ -929,8 +953,6 @@ def bypass_paywall(url, strings, job_id=None):
     else:
         set_step(job_id, 'fetch')
         response = requests.get(url, headers=googlebot_headers, timeout=30)
-        response.encoding = response.apparent_encoding
-        html_text = response.text
         final_url = response.url
 
         # Treat error status codes as a challenge so the archive fallbacks trigger.
@@ -938,6 +960,8 @@ def bypass_paywall(url, strings, job_id=None):
         # JS redirect back to the homepage), causing the browser to redirect away.
         if response.status_code in (401, 403, 407, 429) or response.status_code >= 500:
             html_text = ""
+        else:
+            html_text = response_text(response)
 
     set_step(job_id, 'detect')
     if not html_text or is_challenge_page(html_text):
@@ -970,10 +994,31 @@ def bypass_paywall(url, strings, job_id=None):
     return result
 
 
-def normalize_cache_url(url):
-    if "://" in url:
-        return "https://" + url.split("://", 1)[1]
-    return "https://" + url
+def canonical_url(link):
+    """The URL to fetch for a link, whether typed, pasted or taken from our own path."""
+    link = link.strip()
+    prefix = re.match(r"https?(?::|%3a)(?:/|%2f)+", link, re.IGNORECASE)
+    if prefix:
+        # Encoded as a whole (https%3A%2F%2F...), which the bookmarklet does.
+        if "%" in prefix.group():
+            link = unquote(link)
+        # Some reverse proxies merge the slashes in our path.
+        link = re.sub(r"^(https?):/+", r"\1://", link, flags=re.IGNORECASE)
+    elif not re.match(r"[a-z][a-z0-9+.-]*://", link, re.IGNORECASE):
+        link = "https://" + link
+    # Browsers percent-encode a non-ASCII host when it is part of our path.
+    return re.sub(
+        r"^(https?://)([^/?#@]+)(?=[/?#]|$)",
+        lambda match: match.group(1) + unquote(match.group(2)),
+        link,
+        flags=re.IGNORECASE,
+    )
+
+
+def page_cache_key(url):
+    # The fragment never reaches the server, and the browser may have changed
+    # which characters are percent-encoded.
+    return requote_uri(urldefrag(url).url)
 
 
 def clean_page_cache():
@@ -983,39 +1028,48 @@ def clean_page_cache():
         del page_cache[k]
 
 
+def get_cached_page(url):
+    with page_cache_lock:
+        clean_page_cache()
+        cached = page_cache.get(page_cache_key(url))
+    return cached['html'] if cached else None
+
+
+def fetch_page(url, strings, job_id=None):
+    """Fetch an article and remember it for a few minutes."""
+    result = bypass_paywall(url, strings, job_id)
+    # Never cache challenge/error pages — only store clean article HTML.
+    if not is_challenge_page(result):
+        key = page_cache_key(url)
+        with page_cache_lock:
+            clean_page_cache()
+            page_cache.pop(key, None)
+            while len(page_cache) >= PAGE_CACHE_MAX_ENTRIES:
+                del page_cache[next(iter(page_cache))]  # the oldest entry
+            page_cache[key] = {'html': result, 'timestamp': time.time()}
+    return result
+
+
+def describe_error(error, strings):
+    """The message to show for a failed fetch, and its HTTP status."""
+    if isinstance(error, UserFacingError):
+        return error.user_message, 400
+    if isinstance(error, requests.exceptions.Timeout):
+        return strings["timeout_error"], 400
+    if isinstance(error, requests.exceptions.ConnectionError):
+        return strings["connection_error"], 400
+    if isinstance(error, requests.exceptions.RequestException):
+        return strings["request_error"], 400
+    app.logger.error("Unexpected error while fetching a page", exc_info=error)
+    return strings["unexpected_error"], 500
+
+
 def fetch_worker(job_id, url, strings):
     try:
-        result = bypass_paywall(url, strings, job_id)
-        # get_article looks the page up by request.url, which is in this form.
-        cache_key = uri_to_iri("/" + normalize_cache_url(url))[1:]
-        # Never cache challenge/error pages — only store clean article HTML.
-        if not is_challenge_page(result):
-            with page_cache_lock:
-                clean_page_cache()
-                page_cache[cache_key] = {'html': result, 'timestamp': time.time()}
-        with jobs_lock:
-            jobs[job_id]['result'] = cache_key
-            jobs[job_id]['step'] = 'done'
-    except requests.exceptions.Timeout:
-        with jobs_lock:
-            jobs[job_id]['error'] = strings["timeout_error"]
-            jobs[job_id]['step'] = 'error'
-    except requests.exceptions.ConnectionError:
-        with jobs_lock:
-            jobs[job_id]['error'] = strings["connection_error"]
-            jobs[job_id]['step'] = 'error'
-    except requests.exceptions.RequestException as e:
-        with jobs_lock:
-            jobs[job_id]['error'] = strings["request_error"]
-            jobs[job_id]['step'] = 'error'
-    except UserFacingError as error:
-        with jobs_lock:
-            jobs[job_id]['error'] = error.user_message
-            jobs[job_id]['step'] = 'error'
-    except Exception as e:
-        with jobs_lock:
-            jobs[job_id]['error'] = strings["unexpected_error"]
-            jobs[job_id]['step'] = 'error'
+        fetch_page(url, strings, job_id)
+        update_job(job_id, result=url, step='done')
+    except Exception as error:
+        update_job(job_id, error=describe_error(error, strings)[0], step='error')
 
 
 @app.route("/favicon.ico")
@@ -1029,6 +1083,11 @@ def favicon():
     return "", 404
 
 
+@app.route("/robots.txt")
+def robots():
+    return Response("User-agent: *\nDisallow: /\n", mimetype="text/plain")
+
+
 @app.route("/")
 def main_page():
     return render_main_page()
@@ -1036,14 +1095,10 @@ def main_page():
 
 @app.route("/status")
 def status_stream():
-    url = request.args.get("url", "")
-    # request.args is already decoded. Only a link that was pasted fully
-    # encoded (https%3A%2F%2F...) still needs decoding.
-    if url.lower().startswith(("http%3a", "https%3a")):
-        url = unquote(url)
-
-    if not url:
+    link = request.args.get("url", "").strip()
+    if not link:
         return "Missing URL", 400
+    url = canonical_url(link)
 
     strings = load_strings()
     job_id = str(uuid.uuid4())
@@ -1056,6 +1111,7 @@ def status_stream():
 
     def generate():
         last_step = None
+        last_sent = time.monotonic()
         try:
             while True:
                 with jobs_lock:
@@ -1066,6 +1122,7 @@ def status_stream():
                 current = job['step']
                 if current != last_step:
                     last_step = current
+                    last_sent = time.monotonic()
                     if current == 'done':
                         yield f"event: step\ndata: {json.dumps({'step': 'done', 'redirect': '/' + job['result']})}\n\n"
                         break
@@ -1074,6 +1131,9 @@ def status_stream():
                         break
                     else:
                         yield f"event: step\ndata: {json.dumps({'step': current})}\n\n"
+                elif time.monotonic() - last_sent > STREAM_KEEPALIVE:
+                    last_sent = time.monotonic()
+                    yield ": keepalive\n\n"
 
                 time.sleep(0.2)
         finally:
@@ -1090,46 +1150,33 @@ def show_article():
     strings = load_strings()
     try:
         return bypass_paywall(link, strings)
-    except requests.exceptions.Timeout:
-        return strings["timeout_error"], 400
-    except requests.exceptions.ConnectionError:
-        return strings["connection_error"], 400
-    except requests.exceptions.RequestException:
-        return strings["request_error"], 400
-    except UserFacingError as error:
-        return error.user_message, 400
-    except Exception:
-        return strings["unexpected_error"], 500
+    except Exception as error:
+        return describe_error(error, strings)
 
 
-@app.route("/", defaults={"path": ""})
+def requested_link():
+    """
+    The link in our own path, exactly as the client sent it. The decoded path
+    can't tell a separator from an encoded character, such as / from %2F.
+    """
+    raw = request.environ.get("RAW_URI") or request.environ.get("REQUEST_URI") or ""
+    if not raw.startswith("/"):
+        raw = request.url.split(request.host, 1)[1]
+    return raw.removeprefix(request.script_root).lstrip("/")
+
+
 @app.route("/<path:path>", methods=["GET"])
 def get_article(path):
     strings = load_strings()
-    full_url = request.url
-    parts = full_url.split("/", 4)
-    if len(parts) >= 5:
-        actual_url = "https://" + parts[4].lstrip("/")
-
-        with page_cache_lock:
-            cached = page_cache.get(actual_url)
-        if cached:
-            return cached['html']
-
-        try:
-            return bypass_paywall(actual_url, strings)
-        except requests.exceptions.Timeout:
-            return strings["timeout_error"], 400
-        except requests.exceptions.ConnectionError:
-            return strings["connection_error"], 400
-        except requests.exceptions.RequestException:
-            return strings["request_error"], 400
-        except UserFacingError as error:
-            return error.user_message, 400
-        except Exception:
-            return strings["unexpected_error"], 500
-    else:
+    link = requested_link()
+    # Not a link but a stray asset request from a page, such as /assets/app.js.
+    if not re.match(r"https?(:|%3a)", link, re.IGNORECASE) and "." not in link.split("/")[0]:
         return strings["invalid_url"], 400
+    url = canonical_url(link)
+    try:
+        return get_cached_page(url) or fetch_page(url, strings)
+    except Exception as error:
+        return describe_error(error, strings)
 
 
 if __name__ == "__main__":

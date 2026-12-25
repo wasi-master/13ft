@@ -80,10 +80,10 @@ FLASK_APP=app/portable.py flask run --host=127.0.0.1 --port=9982
 You can create a bookmarklet that performs the URL transformation by writing a small JavaScript snippet. Below is the JavaScript code for your bookmarklet:
 
 ```javascript
-javascript: (function () {window.location.href="https://localhost:5000/" + encodeURIComponent(window.location.href);})();
+javascript: (function () {window.location.href="http://localhost:5000/" + encodeURIComponent(window.location.href);})();
 ```
 
-You can replace https://localhost:5000/ with your own 13ft instance if desired.
+You can replace http://localhost:5000/ with your own 13ft instance if desired.
 
 Steps:
 
@@ -173,6 +173,18 @@ WantedBy=multi-user.target
 </VirtualHost>
 ```
 
+## Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PORT` | `5000` | Port the server listens on |
+| `THREADS` | `16` | Requests gunicorn handles at the same time |
+| `LOCALE` | `en` | Language of the interface, see [Localisation](#localisation) |
+| `THIRTEENFT_FETCH_ENDPOINT` | not set | [External article fetcher](#use-an-external-article-fetcher) |
+
+Gunicorn has to run with a single worker process, because fetched pages are cached in memory. Raise
+`THREADS` instead if you need more capacity.
+
 ## Use an external article fetcher
 
 Set `THIRTEENFT_FETCH_ENDPOINT` to an HTTP(S) endpoint you operate, such as `http://fetcher:8080/fetch`.
@@ -205,8 +217,15 @@ Built-in locales:
 
 - `en` (default)
 - `de`
+- `es`
+- `eu`
 - `fr`
+- `it`
+- `ja`
 - `ko`
+- `pt`
+- `ru`
+- `zh`
 
 Examples:
 
@@ -218,7 +237,7 @@ LOCALE=de python portable.py
 LOCALE=fr python -m gunicorn 'portable:app'
 ```
 
-To add a new locale, copy `app/locales/en.json` to a new file such as `app/locales/es.json` and translate the values.
+To add a new locale, copy `app/locales/en.json` to a new file such as `app/locales/nl.json` and translate the values.
 
 ## Screenshots
 

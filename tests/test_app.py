@@ -148,10 +148,15 @@ class AppTests(unittest.TestCase):
         source = '<html><head><base href="/"></head><body>Article</body></html>'
         soup = web.BeautifulSoup(web.process_html_document(source, URL), "html.parser")
         self.assertEqual(len(soup.find_all("base")), 1)
-        self.assertEqual(soup.base["href"], "https://example.com/news/")
+        self.assertEqual(soup.base["href"], "https://example.com/")
+
+    def test_html_keeps_base_on_another_host(self):
+        source = '<html><head><base href="https://cdn.example.com/app/"></head><body>Article</body></html>'
+        soup = web.BeautifulSoup(web.process_html_document(source, URL), "html.parser")
+        self.assertEqual(soup.base["href"], "https://cdn.example.com/app/")
 
     def test_direct_fetch_adds_scheme_and_googlebot(self):
-        response = Mock(status_code=200, text=ARTICLE, url=URL, apparent_encoding="utf-8")
+        response = Mock(status_code=200, text=ARTICLE, url=URL, headers={"Content-Type": "text/html; charset=utf-8"})
         with patch.object(web.requests, "get", return_value=response) as get:
             result = web.bypass_paywall("example.com/news/article", self.strings)
         get.assert_called_once_with(URL, headers=web.googlebot_headers, timeout=30)
@@ -241,6 +246,97 @@ class AppTests(unittest.TestCase):
         for name, page in pages.items():
             with self.subTest(name):
                 self.assertTrue(web.is_challenge_page(page))
+
+    def test_path_link_is_fetched_as_requested(self):
+        cases = {
+            "/https://example.com/a%2Fb?u=x%26y": "https://example.com/a%2Fb?u=x%26y",
+            "/https%3A%2F%2Fexample.com%2Fa%3Fq%3D1%26r%3D2": "https://example.com/a?q=1&r=2",
+            "/https:/example.com/a": "https://example.com/a",
+            "/http://example.com/a": "http://example.com/a",
+            "/http://wiki/a": "http://wiki/a",
+            "/example.com/news/article": URL,
+            "/example.com": "https://example.com",
+            "/https://b%C3%BCcher.example/a": "https://b\u00fccher.example/a",
+        }
+        for path, expected in cases.items():
+            with self.subTest(path), patch.object(web, "bypass_paywall", return_value=ARTICLE) as fetch:
+                self.assertEqual(self.client.get(path).status_code, 200)
+                self.assertEqual(fetch.call_args.args[0], expected)
+            web.page_cache.clear()
+
+    def test_path_link_without_a_raw_uri(self):
+        # Not every WSGI server provides RAW_URI or REQUEST_URI.
+        with web.app.test_request_context("/" + URL + "?page=2") as context:
+            for name in ("RAW_URI", "REQUEST_URI"):
+                context.request.environ.pop(name, None)
+            self.assertEqual(web.requested_link(), URL + "?page=2")
+
+    def test_stray_asset_request_is_not_fetched(self):
+        with patch.object(web, "bypass_paywall") as fetch:
+            self.assertEqual(self.client.get("/assets/app.js").status_code, 400)
+        fetch.assert_not_called()
+
+    def test_robots_txt_disallows_crawling(self):
+        self.assertIn(b"Disallow: /", self.client.get("/robots.txt").data)
+
+    def test_link_without_scheme(self):
+        self.assertEqual(web.canonical_url(" httpbin.org/html "), "https://httpbin.org/html")
+        self.assertEqual(web.canonical_url("example.com/?u=https://x.org"), "https://example.com/?u=https://x.org")
+
+    def test_status_redirect_with_fragment_finds_the_cached_page(self):
+        with patch.object(web, "bypass_paywall", return_value=ARTICLE) as fetch:
+            body = self.client.get("/status", query_string={"url": URL + "#part-2"}).get_data(as_text=True)
+            redirect = json.loads(body.rsplit("data: ", 1)[1].strip())["redirect"]
+            self.assertEqual(redirect, "/" + URL + "#part-2")
+            self.client.get("/" + URL)
+        fetch.assert_called_once()
+
+    def test_expired_page_is_fetched_again(self):
+        web.page_cache[URL] = {"html": "stale", "timestamp": 0}
+        with patch.object(web, "bypass_paywall", return_value=ARTICLE):
+            self.assertEqual(self.client.get("/" + URL).get_data(as_text=True), ARTICLE)
+
+    def test_cache_size_is_limited(self):
+        with patch.object(web, "bypass_paywall", return_value=ARTICLE), patch.object(web, "PAGE_CACHE_MAX_ENTRIES", 2):
+            for name in ("a", "b", "c"):
+                web.fetch_page("https://example.com/" + name, self.strings)
+        self.assertEqual(list(web.page_cache), ["https://example.com/b", "https://example.com/c"])
+
+    def test_archive_org_snapshot_uses_the_original_url(self):
+        lookup = Mock()
+        lookup.json.return_value = {"archived_snapshots": {"closest": {
+            "available": True, "url": "http://web.archive.org/web/20240101000000/" + URL,
+        }}}
+        snapshot_url = "https://web.archive.org/web/20240101000000id_/" + URL
+        for status, expected in ((200, (ARTICLE, URL)), (503, (None, None))):
+            page = Mock(status_code=status, text=ARTICLE, url=snapshot_url, headers={"Content-Type": "text/html; charset=utf-8"})
+            with self.subTest(status), patch.object(web.requests, "get", side_effect=[lookup, page]) as get:
+                self.assertEqual(web.fetch_via_archive_org(URL), expected)
+                self.assertEqual(get.call_args.args[0], snapshot_url)
+
+    def test_declared_charset_is_used(self):
+        text = "Caf\u00e9 \u201cd\u00e9j\u00e0 vu\u201d \u20ac5"
+        for content_type, markup in (("text/html; charset=windows-1252", ""), ("text/html", "<meta charset=windows-1252>")):
+            response = web.requests.Response()
+            response.headers["Content-Type"] = content_type
+            response.encoding = web.requests.utils.get_encoding_from_headers(response.headers)
+            response._content = (markup + text).encode("windows-1252")
+            with self.subTest(content_type):
+                self.assertEqual(web.response_text(response), markup + text)
+
+    def test_worker_survives_a_client_that_left(self):
+        with patch.object(web, "bypass_paywall", return_value=ARTICLE):
+            web.fetch_worker("removed-job", URL, self.strings)
+        self.assertEqual(web.jobs, {})
+
+    def test_status_stream_sends_keepalives(self):
+        def slow(*args):
+            web.time.sleep(0.5)
+            return ARTICLE
+        with patch.object(web, "bypass_paywall", side_effect=slow), patch.object(web, "STREAM_KEEPALIVE", 0.1):
+            body = self.client.get("/status", query_string={"url": URL}).get_data(as_text=True)
+        self.assertIn(": keepalive", body)
+        self.assertIn('"done"', body)
 
     def test_cache_removes_only_expired_entries(self):
         web.page_cache.update({"old": {"timestamp": 0}, "fresh": {"timestamp": 999}})

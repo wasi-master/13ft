@@ -1,0 +1,12 @@
+.git
+.github
+.claude
+.vercel
+.env*
+.DS_Store
+**/__pycache__
+**/*.pyc
+venv
+.venv
+screenshots
+tests
