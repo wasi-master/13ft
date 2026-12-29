@@ -64,6 +64,15 @@ _DEFAULT_STRINGS = {
         "and no usable snapshot was found on archive.org or archive.today. "
         "This site is actively blocking automated requests."
     ),
+    "archive_captcha_error": (
+        "The site is blocking automated requests, and archive.today asked for a "
+        "CAPTCHA that 13ft can't solve. You can look for a snapshot there yourself."
+    ),
+    "archive_org_unavailable": (
+        "archive.org could not be checked, because it was unreachable or is "
+        "limiting requests. Trying again later may help."
+    ),
+    "open_archive_button": "Open archive.today",
     "timeout_error": "The website took too long to respond (30s timeout). Try again later.",
     "connection_error": "Could not connect to the website. Check the URL and try again.",
     "request_error": "Failed to fetch the page.",
@@ -118,9 +127,23 @@ STREAM_KEEPALIVE = 15
 
 
 class UserFacingError(Exception):
-    def __init__(self, user_message):
+    def __init__(self, user_message, link=None):
         super().__init__(user_message)
         self.user_message = user_message
+        self.link = link  # A page the user can open themselves instead.
+
+
+class ArchiveUnavailableError(Exception):
+    """An archive could not be asked, so it may still have a snapshot."""
+
+
+class ArchiveCaptchaError(Exception):
+    """An archive wants a CAPTCHA solved before it shows its snapshot."""
+
+    def __init__(self, link):
+        super().__init__(link)
+        self.link = link
+
 
 html = """
 <!DOCTYPE html>
@@ -519,7 +542,7 @@ html = """
             document.getElementById('progress-fill').style.width = '0%';
         }
 
-        function showError(message) {
+        function showError(message, link) {
             const area = document.getElementById('error-area');
             area.innerHTML = '';
             const box = document.createElement('div');
@@ -529,6 +552,16 @@ html = """
             box.appendChild(strong);
             box.appendChild(document.createTextNode(message));
             area.appendChild(box);
+            if (link) {
+                const open = document.createElement('a');
+                open.href = link;
+                open.target = '_blank';
+                open.rel = 'noopener noreferrer';
+                open.className = 'retry-btn';
+                open.style.marginRight = '8px';
+                open.textContent = UI_STRINGS.open_archive_button;
+                area.appendChild(open);
+            }
             const retry = document.createElement('a');
             retry.href = '/';
             retry.className = 'retry-btn';
@@ -576,7 +609,7 @@ html = """
                 evtSource.close();
                 clearInterval(timer);
                 const data = JSON.parse(e.data);
-                showError(data.message);
+                showError(data.message, data.link);
             });
 
             evtSource.onerror = function() {
@@ -619,6 +652,7 @@ def render_main_page():
     ui_strings = {
         "error_title": strings["error_title"],
         "retry_button": strings["retry_button"],
+        "open_archive_button": strings["open_archive_button"],
         "elapsed_template": strings["elapsed_template"],
         "connection_lost_error": strings["connection_lost_error"],
     }
@@ -937,11 +971,15 @@ def fetch_via_freedium(url, job_id=None):
 
 
 def fetch_via_archive_org(url, job_id=None):
+    """
+    The newest archive.org snapshot, or (None, None) if there isn't one. Raises
+    ArchiveUnavailableError when archive.org could not be asked.
+    """
     set_step(job_id, 'fallback_org')
-    wayback_api = "https://archive.org/wayback/available"
     try:
-        meta = fetch_url(wayback_api, params={"url": url}, timeout=15).json()
-        snapshot = meta.get("archived_snapshots", {}).get("closest", {})
+        lookup = fetch_url("https://archive.org/wayback/available", params={"url": url}, timeout=15)
+        check_archive_status(lookup)
+        snapshot = lookup.json().get("archived_snapshots", {}).get("closest", {})
         if not snapshot.get("available"):
             return None, None
         archived_url = snapshot["url"]
@@ -954,27 +992,52 @@ def fetch_via_archive_org(url, job_id=None):
                 1,
             )
         resp = fetch_url(archived_url, headers=googlebot_headers, timeout=30)
+        check_archive_status(resp)
         if resp.status_code != 200:
             return None, None
         # The id_ snapshot is the untouched original page, so its relative links
         # belong to the original site and not to web.archive.org.
         original_url = resp.url.split("id_/", 1)[-1]
         return response_text(resp), original_url
-    except Exception:
-        return None, None
+    except Exception as error:
+        app.logger.warning("archive.org lookup failed: %s: %s", type(error).__name__, error)
+        raise ArchiveUnavailableError("archive.org") from error
+
+
+def check_archive_status(response):
+    if response.status_code == 429 or response.status_code >= 500:
+        raise ArchiveUnavailableError(f"HTTP {response.status_code}")
+
+
+def is_archive_ph_captcha(html_text):
+    """
+    True for archive.today's own CAPTCHA page. It is megabytes of inline styles,
+    so is_challenge_page doesn't see its text. A snapshot has the title of the
+    archived page, while this page has only the name of the mirror.
+    """
+    title = re.search(r"<title>\s*archive\.\w+\s*</title>", html_text[:5000], re.IGNORECASE)
+    return bool(title) and "captcha" in html_text.lower()
 
 
 def fetch_via_archive_ph(url, job_id=None):
-    """Try archive.today / archive.ph / archive.is — all mirrors of the same service."""
+    """
+    Try archive.today / archive.ph / archive.is — all mirrors of the same service.
+    Raises ArchiveCaptchaError if it wants a CAPTCHA solved first.
+    """
     set_step(job_id, 'fallback_ph')
     for mirror in ARCHIVE_PH_MIRRORS:
+        newest_url = f"https://{mirror}/newest/{quote(url, safe=':/')}"
         try:
-            newest_url = f"https://{mirror}/newest/{quote(url, safe=':/')}"
             resp = fetch_url(
                 newest_url,
                 headers=REAL_BROWSER_HEADERS,
                 timeout=20,
             )
+            text = resp.text
+            # Checked before the status, which can be 429 for this page. The other
+            # mirrors would ask as well.
+            if is_archive_ph_captcha(text):
+                raise ArchiveCaptchaError(newest_url)
             if resp.status_code != 200:
                 continue
 
@@ -984,7 +1047,6 @@ def fetch_via_archive_ph(url, job_id=None):
             if re.search(r"archive\.(ph|today|is|li)/newest/", final):
                 continue
 
-            text = resp.text
             if is_challenge_page(text):
                 continue
 
@@ -993,6 +1055,8 @@ def fetch_via_archive_ph(url, job_id=None):
                 continue
 
             return text, final
+        except ArchiveCaptchaError:
+            raise
         except Exception:
             continue
     return None, None
@@ -1084,7 +1148,8 @@ def bypass_paywall(url, strings, job_id=None):
         # Treat error status codes as a challenge so the archive fallbacks trigger.
         # Sites like News24 return 403 with their homepage HTML (which contains a
         # JS redirect back to the homepage), causing the browser to redirect away.
-        if response.status_code in (401, 403, 407, 429) or response.status_code >= 500:
+        # Others, like rp-online.de, answer bots with 402 and a short notice.
+        if response.status_code in (401, 402, 403, 407, 429) or response.status_code >= 500:
             html_text = ""
         else:
             html_text = response_text(response)
@@ -1092,26 +1157,40 @@ def bypass_paywall(url, strings, job_id=None):
     set_step(job_id, 'detect')
     if not html_text or is_challenge_page(html_text):
         recovered = False
+        archive_org_failed = False
+        captcha_link = None
 
-        archived_html, archived_url = fetch_via_archive_org(url, job_id)
+        try:
+            archived_html, archived_url = fetch_via_archive_org(url, job_id)
+        except ArchiveUnavailableError:
+            archived_html, archived_url = None, None
+            archive_org_failed = True
         if archived_html and not is_challenge_page(archived_html):
             html_text = archived_html
             final_url = archived_url
             recovered = True
 
         if not recovered:
-            archived_html, archived_url = fetch_via_archive_ph(url, job_id)
+            try:
+                archived_html, archived_url = fetch_via_archive_ph(url, job_id)
+            except ArchiveCaptchaError as error:
+                archived_html, archived_url = None, None
+                captcha_link = error.link
             if archived_html and not is_challenge_page(archived_html):
                 html_text = archived_html
                 final_url = archived_url
                 recovered = True
 
         if not recovered:
-            if medium:
+            if captcha_link:
+                msg = strings["archive_captcha_error"]
+            elif medium:
                 msg = strings["medium_challenge_error"]
             else:
                 msg = strings["challenge_error"]
-            raise UserFacingError(msg)
+            if archive_org_failed:
+                msg += " " + strings["archive_org_unavailable"]
+            raise UserFacingError(msg, captcha_link)
 
     set_step(job_id, 'process')
     result = process_html_document(html_text, final_url)
@@ -1190,12 +1269,24 @@ def describe_error(error, strings):
     return strings["unexpected_error"], 500
 
 
+def error_response(error, strings):
+    """The error as a page, with a link if there is one the user can open instead."""
+    message, status = describe_error(error, strings)
+    link = getattr(error, "link", None)
+    if not link:
+        return message, status
+    return (
+        f'<!doctype html><meta charset="utf-8"><p>{escape(message)}</p>'
+        f'<p><a href="{escape(link)}" rel="noopener noreferrer">{escape(strings["open_archive_button"])}</a></p>'
+    ), status
+
+
 def fetch_worker(job_id, url, strings):
     try:
         fetch_page(url, strings, job_id)
         update_job(job_id, result=url, step='done')
     except Exception as error:
-        update_job(job_id, error=describe_error(error, strings)[0], step='error')
+        update_job(job_id, error=describe_error(error, strings)[0], link=getattr(error, "link", None), step='error')
 
 
 @app.route("/favicon.ico")
@@ -1253,7 +1344,7 @@ def status_stream():
                         yield f"event: step\ndata: {json.dumps({'step': 'done', 'redirect': '/' + job['result']})}\n\n"
                         break
                     elif current == 'error':
-                        yield f"event: error_msg\ndata: {json.dumps({'message': job['error']})}\n\n"
+                        yield f"event: error_msg\ndata: {json.dumps({'message': job['error'], 'link': job.get('link')})}\n\n"
                         break
                     else:
                         yield f"event: step\ndata: {json.dumps({'step': current})}\n\n"
@@ -1277,7 +1368,7 @@ def show_article():
     try:
         return bypass_paywall(link, strings)
     except Exception as error:
-        return describe_error(error, strings)
+        return error_response(error, strings)
 
 
 def requested_link():
@@ -1302,7 +1393,7 @@ def get_article(path):
     try:
         return get_cached_page(url) or fetch_page(url, strings)
     except Exception as error:
-        return describe_error(error, strings)
+        return error_response(error, strings)
 
 
 if __name__ == "__main__":

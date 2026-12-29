@@ -185,10 +185,14 @@ class PrivateAddressTests(unittest.TestCase):
         self.assertEqual(self.server.hits, [("http://news.test/", "news.test")])
 
     def test_archive_and_freedium_requests_are_checked(self):
-        for fetch in (web.fetch_via_freedium, web.fetch_via_archive_org, web.fetch_via_archive_ph):
+        for fetch in (web.fetch_via_freedium, web.fetch_via_archive_ph):
             with self.subTest(fetch.__name__), patch.object(web, "resolve_allowed", side_effect=web.BlockedAddressError) as check:
                 self.assertEqual(fetch("https://example.com/article"), (None, None))
                 check.assert_called()
+        with patch.object(web, "resolve_allowed", side_effect=web.BlockedAddressError), self.assertLogs(web.app.logger, "WARNING"):
+            with self.assertRaises(web.ArchiveUnavailableError) as error:
+                web.fetch_via_archive_org("https://example.com/article")
+        self.assertIsInstance(error.exception.__cause__, web.BlockedAddressError)
 
     def test_operator_can_allow_a_network(self):
         link = f"http://127.0.0.1:{self.port}/article"
