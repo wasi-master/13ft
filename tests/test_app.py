@@ -152,7 +152,7 @@ class AppTests(unittest.TestCase):
 
     def test_direct_fetch_adds_scheme_and_googlebot(self):
         response = Mock(status_code=200, text=ARTICLE, url=URL, apparent_encoding="utf-8")
-        with patch.object(web.requests, "get", return_value=response) as get:
+        with patch.object(web, "fetch_url", return_value=response) as get:
             result = web.bypass_paywall("example.com/news/article", self.strings)
         get.assert_called_once_with(URL, headers=web.googlebot_headers, timeout=30)
         self.assertIn("Useful article content", result)
@@ -199,7 +199,7 @@ class AppTests(unittest.TestCase):
 
     def test_blocked_response_uses_archive(self):
         response = Mock(status_code=403, text="Blocked", url=URL)
-        with patch.object(web.requests, "get", return_value=response), patch.object(web, "fetch_via_archive_org", return_value=(ARTICLE, URL)) as archive, patch.object(web, "fetch_via_archive_ph") as fallback:
+        with patch.object(web, "fetch_url", return_value=response), patch.object(web, "fetch_via_archive_org", return_value=(ARTICLE, URL)) as archive, patch.object(web, "fetch_via_archive_ph") as fallback:
             result = web.bypass_paywall(URL, self.strings)
         self.assertIn("Useful article content", result)
         archive.assert_called_once_with(URL, None)
@@ -207,19 +207,19 @@ class AppTests(unittest.TestCase):
 
     def test_second_archive_is_used_when_first_is_empty(self):
         response = Mock(status_code=403, text="Blocked", url=URL)
-        with patch.object(web.requests, "get", return_value=response), patch.object(web, "fetch_via_archive_org", return_value=(None, None)), patch.object(web, "fetch_via_archive_ph", return_value=(ARTICLE, URL)) as fallback:
+        with patch.object(web, "fetch_url", return_value=response), patch.object(web, "fetch_via_archive_org", return_value=(None, None)), patch.object(web, "fetch_via_archive_ph", return_value=(ARTICLE, URL)) as fallback:
             self.assertIn("Useful article content", web.bypass_paywall(URL, self.strings))
         fallback.assert_called_once_with(URL, None)
 
     def test_all_archives_empty_raise_user_error(self):
         response = Mock(status_code=403, text="Blocked", url=URL)
-        with patch.object(web.requests, "get", return_value=response), patch.object(web, "fetch_via_archive_org", return_value=(None, None)), patch.object(web, "fetch_via_archive_ph", return_value=(None, None)):
+        with patch.object(web, "fetch_url", return_value=response), patch.object(web, "fetch_via_archive_org", return_value=(None, None)), patch.object(web, "fetch_via_archive_ph", return_value=(None, None)):
             with self.assertRaises(web.UserFacingError) as error:
                 web.bypass_paywall(URL, self.strings)
         self.assertEqual(str(error.exception), self.strings["challenge_error"])
 
     def test_medium_uses_freedium_before_direct_fetch(self):
-        with patch.object(web, "fetch_via_freedium", return_value=(ARTICLE, URL)), patch.object(web.requests, "get") as get:
+        with patch.object(web, "fetch_via_freedium", return_value=(ARTICLE, URL)), patch.object(web, "fetch_url") as get:
             self.assertIn("Useful article content", web.bypass_paywall("https://medium.com/story", self.strings))
         get.assert_not_called()
 

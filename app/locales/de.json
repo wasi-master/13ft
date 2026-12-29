@@ -18,6 +18,7 @@
   "step_cleanup": "Ansicht wird bereinigt und vorbereitet...",
   "step_done": "Fertig!",
   "invalid_url": "Ungültige URL",
+  "blocked_address_error": "Diese Adresse liegt in einem privaten oder reservierten Netzwerk und kann von hier aus nicht geöffnet werden.",
   "medium_challenge_error": "Medium hat eine Anti-Bot-Prüfung ausgeliefert und Freedium / archive.org / archive.today lieferten kein Ergebnis. Der Artikel ist möglicherweise noch zu neu, um archiviert worden zu sein.",
   "challenge_error": "Die Website hat eine Anti-Bot-Prüfung (Cloudflare oder ähnlich) ausgeliefert und es wurde kein brauchbarer Schnappschuss auf archive.org oder archive.today gefunden. Diese Website blockiert aktiv automatisierte Anfragen.",
   "timeout_error": "Die Website hat zu lange zum Antworten gebraucht (30s-Timeout). Bitte versuchen Sie es später erneut.",

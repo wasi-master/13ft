@@ -18,6 +18,7 @@
   "step_cleanup": "Limpando e preparando a visualização...",
   "step_done": "Concluído!",
   "invalid_url": "URL inválida",
+  "blocked_address_error": "Este endereço está em uma rede privada ou reservada e não pode ser aberto daqui.",
   "medium_challenge_error": "O Medium exibiu um desafio anti-bot e Freedium / archive.org / archive.today não retornaram nada. O artigo pode ser novo demais para ter sido arquivado.",
   "challenge_error": "O site apresentou um desafio anti-bot (Cloudflare ou similar) e não foi encontrada uma snapshot utilizável no archive.org ou archive.today. Este site está bloqueando ativamente solicitações automatizadas.",
   "timeout_error": "O site demorou muito para responder (timeout de 30s). Tente novamente mais tarde.",

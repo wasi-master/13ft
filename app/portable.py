@@ -1,8 +1,10 @@
+import ipaddress
 import json
 import os
 import flask
 import re
 import requests
+import socket
 import uuid
 import threading
 import time
@@ -12,9 +14,23 @@ from urllib.parse import urljoin, urlparse, quote, unquote
 from flask import request, Response
 from werkzeug.urls import uri_to_iri
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+from requests.utils import select_proxy
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+
+
+def parse_networks(value):
+    """Networks from a comma-separated list, such as "192.168.1.0/24, 10.0.0.5"."""
+    return [ipaddress.ip_network(part.strip(), strict=False) for part in value.split(",") if part.strip()]
+
 
 app = flask.Flask(__name__)
 app.config["ARTICLE_FETCH_ENDPOINT"] = os.environ.get("THIRTEENFT_FETCH_ENDPOINT", "").strip()
+# Private networks the operator wants to read pages from. None by default.
+app.config["ALLOWED_PRIVATE_NETWORKS"] = parse_networks(os.environ.get("THIRTEENFT_ALLOWED_PRIVATE_NETWORKS", ""))
+MAX_REDIRECTS = 10
 MAX_FETCH_RESPONSE_BYTES = 8 * 1024 * 1024
 
 _DEFAULT_STRINGS = {
@@ -37,6 +53,7 @@ _DEFAULT_STRINGS = {
     "step_cleanup": "Cleaning up & preparing view...",
     "step_done": "Done!",
     "invalid_url": "Invalid URL",
+    "blocked_address_error": "This address is on a private or reserved network, so it can't be opened from here.",
     "medium_challenge_error": (
         "Medium served an anti-bot challenge and Freedium / archive.org / "
         "archive.today all came back empty. The article may be too new to "
@@ -719,6 +736,114 @@ def is_challenge_page(html_text):
     return hits >= 2
 
 
+class BlockedAddressError(Exception):
+    """The host has no address that 13ft is allowed to connect to."""
+
+
+# Only this block of IPv6 is handed out for the public internet.
+IPV6_GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
+# Translates to the IPv4 address in its last 32 bits on networks with NAT64.
+NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+# A public address, but Azure answers it with a virtual machine's own metadata.
+AZURE_WIRE_SERVER = ipaddress.ip_address("168.63.129.16")
+
+
+def is_allowed_address(value):
+    """True for a public address, or one in a network the operator has allowed."""
+    address = ipaddress.ip_address(value)
+    if address.version == 6:
+        embedded = address.ipv4_mapped or address.sixtofour
+        if address in NAT64_PREFIX:
+            embedded = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+        address = embedded or address
+    if any(address in network for network in app.config["ALLOWED_PRIVATE_NETWORKS"]):
+        return True
+    if address.version == 6 and address not in IPV6_GLOBAL_UNICAST:
+        return False
+    return address.is_global and not address.is_multicast and address != AZURE_WIRE_SERVER
+
+
+def resolve_allowed(host, port):
+    """Resolve a host once and return only the addresses that may be connected to."""
+    try:
+        found = socket.getaddrinfo(host.strip("[]"), port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError) as error:
+        raise requests.exceptions.ConnectionError(f"Could not resolve {host}") from error
+    addresses = list(dict.fromkeys(entry[4][0] for entry in found))
+    allowed = [address for address in addresses if is_allowed_address(address)]
+    if not allowed:
+        raise BlockedAddressError(f"{host} is at {', '.join(addresses)}")
+    return allowed
+
+
+class CheckedConnection:
+    """
+    Checks the address at the moment of connecting, and connects to that same
+    address. Checking the URL beforehand would leave a second DNS lookup, which
+    could give a different answer (DNS rebinding).
+    """
+
+    def _new_conn(self):
+        host = self._dns_host
+        try:
+            for address in resolve_allowed(host, self.port):
+                # Only the socket uses this. The Host header and the TLS
+                # certificate check need the name, which is put back below.
+                self._dns_host = address
+                try:
+                    return super()._new_conn()
+                except (ConnectTimeoutError, NewConnectionError) as error:
+                    last_error = error
+            raise last_error
+        finally:
+            self._dns_host = host
+
+
+class CheckedHTTPConnection(CheckedConnection, HTTPConnection):
+    pass
+
+
+class CheckedHTTPSConnection(CheckedConnection, HTTPSConnection):
+    pass
+
+
+class CheckedHTTPPool(HTTPConnectionPool):
+    ConnectionCls = CheckedHTTPConnection
+
+
+class CheckedHTTPSPool(HTTPSConnectionPool):
+    ConnectionCls = CheckedHTTPSConnection
+
+
+class CheckedAdapter(HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {"http": CheckedHTTPPool, "https": CheckedHTTPSPool}
+
+    def send(self, request, *args, proxies=None, **kwargs):
+        # A proxy (HTTP_PROXY, HTTPS_PROXY) does its own lookup and connects for
+        # us, so checking the name first is all that can be done here.
+        if select_proxy(request.url, proxies):
+            resolve_allowed(urlparse(request.url).hostname, None)
+        return super().send(request, *args, proxies=proxies, **kwargs)
+
+
+def fetch_url(url, **kwargs):
+    """GET a URL and follow its redirects, refusing any hop on a private network."""
+    with requests.Session() as session:
+        session.mount("http://", CheckedAdapter())
+        session.mount("https://", CheckedAdapter())
+        response = session.get(url, allow_redirects=False, **kwargs)
+        kwargs.pop("params", None)  # Already part of the first URL.
+        redirects = 0
+        while response.next:
+            redirects += 1
+            if redirects > MAX_REDIRECTS:
+                raise requests.exceptions.TooManyRedirects(f"More than {MAX_REDIRECTS} redirects")
+            response = session.get(response.next.url, allow_redirects=False, **kwargs)
+        return response
+
+
 def set_step(job_id, step):
     if job_id and job_id in jobs:
         jobs[job_id]['step'] = step
@@ -769,11 +894,10 @@ def fetch_via_freedium(url, job_id=None):
     for mirror in FREEDIUM_MIRRORS:
         try:
             freedium_url = f"https://{mirror}/{clean_url}"
-            resp = requests.get(
+            resp = fetch_url(
                 freedium_url,
                 headers=REAL_BROWSER_HEADERS,
                 timeout=30,
-                allow_redirects=True,
             )
             if resp.status_code != 200:
                 continue
@@ -793,7 +917,7 @@ def fetch_via_archive_org(url, job_id=None):
     set_step(job_id, 'fallback_org')
     wayback_api = "https://archive.org/wayback/available"
     try:
-        meta = requests.get(wayback_api, params={"url": url}, timeout=15).json()
+        meta = fetch_url(wayback_api, params={"url": url}, timeout=15).json()
         snapshot = meta.get("archived_snapshots", {}).get("closest", {})
         if not snapshot.get("available"):
             return None, None
@@ -806,7 +930,7 @@ def fetch_via_archive_org(url, job_id=None):
                 archived_url.split("/web/")[1].split("/")[0] + "id_",
                 1,
             )
-        resp = requests.get(archived_url, headers=googlebot_headers, timeout=30)
+        resp = fetch_url(archived_url, headers=googlebot_headers, timeout=30)
         resp.encoding = resp.apparent_encoding
         return resp.text, resp.url
     except Exception:
@@ -819,11 +943,10 @@ def fetch_via_archive_ph(url, job_id=None):
     for mirror in ARCHIVE_PH_MIRRORS:
         try:
             newest_url = f"https://{mirror}/newest/{quote(url, safe=':/')}"
-            resp = requests.get(
+            resp = fetch_url(
                 newest_url,
                 headers=REAL_BROWSER_HEADERS,
                 timeout=20,
-                allow_redirects=True,
             )
             if resp.status_code != 200:
                 continue
@@ -928,7 +1051,11 @@ def bypass_paywall(url, strings, job_id=None):
             return result
     else:
         set_step(job_id, 'fetch')
-        response = requests.get(url, headers=googlebot_headers, timeout=30)
+        try:
+            response = fetch_url(url, headers=googlebot_headers, timeout=30)
+        except BlockedAddressError as error:
+            app.logger.warning("Refused to fetch a page: %s", error)
+            raise UserFacingError(strings["blocked_address_error"]) from error
         response.encoding = response.apparent_encoding
         html_text = response.text
         final_url = response.url

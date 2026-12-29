@@ -18,6 +18,7 @@
   "step_cleanup": "正在清理并准备视图...",
   "step_done": "完成！",
   "invalid_url": "无效的 URL",
+  "blocked_address_error": "该地址位于私有或保留网络中，无法从此处打开。",
   "medium_challenge_error": "Medium 出现了反机器人挑战，Freedium / archive.org / archive.today 均未返回可用结果。该文章可能太新，尚未被存档。",
   "challenge_error": "该网站返回了反机器人挑战（如 Cloudflare），且在 archive.org 或 archive.today 未找到可用快照。该网站正在主动阻止自动请求。",
   "timeout_error": "该网站响应超时（30 秒超时）。请稍后重试。",

@@ -197,6 +197,25 @@ limit is 8 MiB. The fetcher controls destination and redirect policy. Restrict i
 check resolved addresses before connecting. 13ft renders these articles in a browser sandbox that
 blocks scripts, forms, and remote resources.
 
+## Private networks
+
+13ft only opens pages on public addresses. Links and redirects that lead to a loopback, private,
+link-local or otherwise reserved address are refused, so that a visitor can't use your server to read
+your router, your other services or a cloud provider's metadata.
+
+If you want to open pages from your own network, list the networks or single addresses in
+`THIRTEENFT_ALLOWED_PRIVATE_NETWORKS`, separated by commas:
+
+```sh
+THIRTEENFT_ALLOWED_PRIVATE_NETWORKS="192.168.1.0/24, 10.0.0.5" python portable.py
+```
+
+Anyone who can reach your 13ft server can then read pages from those addresses. Some VPN and proxy apps
+give every website an address in `198.18.0.0/15`; add that network if 13ft refuses all links.
+
+If you set `HTTP_PROXY` or `HTTPS_PROXY`, 13ft checks the address first, but the proxy looks the name up
+again when it connects. Configure the proxy to refuse private addresses as well.
+
 ## Localisation
 
 The UI strings can be localised by setting the `LOCALE` environment variable before starting the app. Locale files live in `app/locales/<locale>.json`.
@@ -262,9 +281,9 @@ python -m unittest discover -s tests -v
 ```
 
 The suite uses Python's standard-library `unittest` and Flask's test client.
-External HTTP calls are mocked; the tests do not contact article sites or archive services.
-Coverage includes routes, error responses, localization, HTML processing, cache expiry,
-archive fallbacks, and server-sent progress events. This does not validate live third-party availability.
+External HTTP calls are mocked or go to a server the tests start on the same machine; the tests do not contact
+article sites or archive services. Coverage includes routes, private address checks, error responses,
+localization, HTML processing, cache expiry, archive fallbacks, and server-sent progress events. This does not validate live third-party availability.
 
 The GitHub Actions build workflow (`.github/workflows/build.yaml`) runs the suite with pytest on every push
 and pull request, before the Docker image is built. A test failure stops the workflow before anything is pushed.
