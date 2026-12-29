@@ -18,6 +18,7 @@
   "step_cleanup": "Bista garbitzen eta prestatzen…",
   "step_done": "Eginda!",
   "invalid_url": "URLa ez da baliozkoa",
+  "blocked_address_error": "Helbide hau sare pribatu edo erreserbatu batean dago, eta ezin da hemendik ireki.",
   "medium_challenge_error": "Medium-ek BOTen aurkako erronka bat itzuli du, eta Freedium / archive.org / archive.today-ek ez dute ezer itzuli. Artikulua berriegia izan daiteke dagoeneko artxibatuta egoteko.",
   "challenge_error": "Guneak BOTen aurkako erronka bat itzuli du (Cloudflare edo antzekoa), eta ez da argazki erabilgarririk aurkitu archive.org edo archive.today-en. Gune hau eskaera automatizatuak aktiboki blokeatzen ari da.",
   "timeout_error": "Webguneak denbora gehiegi behar izan du erantzuteko (30s timeout). Saiatu berriro geroago.",

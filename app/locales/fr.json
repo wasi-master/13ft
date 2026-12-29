@@ -18,6 +18,7 @@
   "step_cleanup": "Nettoyage et préparation de l'affichage...",
   "step_done": "Terminé !",
   "invalid_url": "URL invalide",
+  "blocked_address_error": "Cette adresse se trouve sur un réseau privé ou réservé et ne peut pas être ouverte d'ici.",
   "medium_challenge_error": "Medium a présenté une protection anti-bot et Freedium / archive.org / archive.today n'ont rien renvoyé. L'article est peut-être trop récent pour avoir déjà été archivé.",
   "challenge_error": "Le site a présenté une protection anti-bot (Cloudflare ou similaire) et aucun instantané exploitable n'a été trouvé sur archive.org ou archive.today. Ce site bloque activement les requêtes automatisées.",
   "timeout_error": "Le site web a mis trop de temps à répondre (délai de 30 s). Veuillez réessayer plus tard.",

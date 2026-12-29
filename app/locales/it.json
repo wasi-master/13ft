@@ -18,6 +18,7 @@
   "step_cleanup": "Pulizia e preparazione della vista...",
   "step_done": "Fatto!",
   "invalid_url": "URL non valido",
+  "blocked_address_error": "Questo indirizzo si trova su una rete privata o riservata e non può essere aperto da qui.",
   "medium_challenge_error": "Medium ha mostrato una sfida anti-bot e Freedium / archive.org / archive.today non hanno restituito nulla. L'articolo potrebbe essere troppo recente per essere stato archiviato.",
   "challenge_error": "Il sito ha mostrato una sfida anti-bot (Cloudflare o simile) e non è stato trovato uno snapshot utilizzabile su archive.org o archive.today. Questo sito blocca attivamente le richieste automatiche.",
   "timeout_error": "Il sito ha impiegato troppo tempo a rispondere (timeout 30s). Riprova più tardi.",

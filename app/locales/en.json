@@ -18,6 +18,7 @@
   "step_cleanup": "Cleaning up & preparing view...",
   "step_done": "Done!",
   "invalid_url": "Invalid URL",
+  "blocked_address_error": "This address is on a private or reserved network, so it can't be opened from here.",
   "medium_challenge_error": "Medium served an anti-bot challenge and Freedium / archive.org / archive.today all came back empty. The article may be too new to have been archived yet.",
   "challenge_error": "The site served an anti-bot challenge (Cloudflare or similar) and no usable snapshot was found on archive.org or archive.today. This site is actively blocking automated requests.",
   "timeout_error": "The website took too long to respond (30s timeout). Try again later.",
