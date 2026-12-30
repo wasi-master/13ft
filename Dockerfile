@@ -28,10 +28,11 @@ LABEL org.opencontainers.image.licenses=MIT
 RUN python -m pip install --upgrade pip
 
 USER thirteener
-COPY . .
+COPY requirements.txt .
 RUN --mount=type=cache,mode=0755,target=/home/thirteener/.cache/pip \
   pip install -U -r requirements.txt
 
+COPY . .
 WORKDIR /app
 EXPOSE 5000
 CMD [ "python", "-m", "gunicorn", "portable:app" ]
